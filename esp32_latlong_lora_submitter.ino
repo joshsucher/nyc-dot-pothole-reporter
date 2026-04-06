@@ -15,21 +15,13 @@
  *     using a simple DST rule (second Sunday of March to first Sunday of Nov)
  *   - Sunrise/sunset recalculated once per minute from GPS UTC time
  *
- * ADDED: Periodic LinkCheck connectivity monitoring.
- *   - Every LINKCHECK_INTERVAL_MS (3 min), a LinkCheckReq MAC command is sent
- *     via a minimal (1-byte) unconfirmed uplink.
- *   - If LINKCHECK_FAIL_THRESHOLD consecutive checks get no response,
- *     the device marks itself as disconnected (joined = false) and begins
- *     rejoin attempts. The NeoPixel switches from blue to purple.
- *   - Any successful LinkCheck or confirmed uplink resets the failure counter.
- *
  * ADDED: Differential-drive piezo buzzer on GPIO 48 + GPIO 33.
  *   - Sweet spot ~4 kHz. Uses ESP32 LEDC PWM channels 0 & 1 with
  *     inverted phase for differential drive (doubles effective voltage).
  *   - Success tone: ascending two-note chirp on confirmed uplink (green LED).
  *   - Error tone:   descending two-note tone when GPS fix is lost (dark LED).
  *   - Fix-regained tone: gentle ascending arpeggio when GPS fix returns
- *     (blue/purple LED). Suppressed on first boot (no false alarm).
+ *     (blue LED). Suppressed on first boot (no false alarm).
  *   - Long press (~800 ms) on the button toggles mute/unmute.
  *     Mute state is persisted in NVS and survives power loss.
  *   - Short press behavior is unchanged (snapshot + uplink).
@@ -44,12 +36,11 @@
  *     power loss.
  *   - OLED shows queue depth (e.g. "Queue: 3 pending").
  *
- * MODIFIED: Aggressive LoRaWAN reconnect when fixes are queued.
- *   - When the fix queue is non-empty, join retries use a shorter interval
- *     (JOIN_RETRY_AGGRESSIVE_MS = 5 s vs normal 30 s).
- *   - Uplink retries also use a shorter interval when fixes are pending
- *     (UPLINK_RETRY_AGGRESSIVE_MS = 5 s vs normal 30 s).
- *   - Normal (relaxed) intervals resume once the queue is fully drained.
+ * MODIFIED: Simplified LoRaWAN uplink strategy.
+ *   - No continuous join maintenance or LinkCheck probes.
+ *   - When fixes are queued, the device attempts a join + uplink every
+ *     UPLINK_RETRY_MS (15 s). Each attempt does a fresh join if needed.
+ *   - Once the queue is drained, the device goes idle (no background traffic).
  *
  * MODIFIED: ISR-based button capture for responsiveness.
  *   - GPIO interrupt records press/release edges with timestamps into a
@@ -63,21 +54,18 @@
  * Behavior:
  * - GNSS stays on and is parsed continuously, always seeking/maintaining a fix.
  * - Idle LED:
- *     - Blue when GPS fix is fresh AND LoRaWAN is connected
- *     - Purple when GPS fix is fresh but NOT connected to LoRaWAN
+ *     - Blue when GPS fix is fresh
  *     - Dark when no fresh GPS fix
  * - Button press:
  *     - No GPS fix: flash red 3 times, do nothing else
  *     - GPS fix present:
  *         - enqueue current GPS fix to queue + NVS
- *         - if not joined to LoRaWAN: flash orange 3 times, then keep retrying join/uplink in background
- *         - if joined: pulse orange for at least 2 seconds, then attempt uplink
+ *         - start orange pulse, attempt join+uplink every 15 s
  * - Long button press (~800 ms): toggle piezo mute/unmute (persisted to NVS)
- * - If uplink fails, keep retrying in background until success.
+ * - If uplink fails, keep retrying every 15 s until success.
  * - On success, show green for 3 seconds if queue is now empty, or brief
  *   green flash then back to orange pulse if more fixes remain.
  * - Pending unsent GPS fixes survive power loss and are retried after reboot.
- * - LoRaWAN join is maintained/retried continuously whenever disconnected.
  *
  * Wiring (GY-NEO6MV2 -> Heltec V4):
  *   NEO6M VCC -> 3.3V
@@ -192,10 +180,7 @@ RTC_DATA_ATTR uint8_t LWsession[RADIOLIB_LORAWAN_SESSION_BUF_SIZE];
 #define BUTTON_DEBOUNCE_MS         40UL
 #define LONG_PRESS_MS              800UL    // hold duration for mute toggle
 
-#define JOIN_RETRY_MS              30000UL
-#define JOIN_RETRY_AGGRESSIVE_MS   5000UL   // faster join retry when queue has pending fixes
-#define UPLINK_RETRY_MS            30000UL
-#define UPLINK_RETRY_AGGRESSIVE_MS 5000UL   // faster uplink retry when queue has pending fixes
+#define UPLINK_RETRY_MS            15000UL  // retry join+uplink every 15 s when queue has fixes
 #define UPLINK_DRAIN_DELAY_MS      5000UL   // delay between consecutive queue drain uplinks
 
 #define ORANGE_MIN_MS              2000UL
@@ -209,10 +194,6 @@ RTC_DATA_ATTR uint8_t LWsession[RADIOLIB_LORAWAN_SESSION_BUF_SIZE];
 #define GPS_FIX_MAX_AGE_MS         5000UL
 
 #define SUN_RECALC_INTERVAL_MS     60000UL   // recalculate sunrise/sunset once per minute
-
-// ── LinkCheck connectivity monitoring ───────
-#define LINKCHECK_INTERVAL_MS      180000UL  // send a LinkCheck every 3 minutes
-#define LINKCHECK_FAIL_THRESHOLD   2         // mark disconnected after 2 consecutive failures
 
 // ═══════════════════════════════════════════════
 // Multi-fix queue
@@ -237,19 +218,6 @@ bool queueHasFixes() {
 
 bool queueIsFull() {
   return fixQueueCount >= MAX_PENDING_FIXES;
-}
-
-// ═══════════════════════════════════════════════
-// Adaptive retry helpers
-// ═══════════════════════════════════════════════
-// Returns the appropriate join retry interval based on queue state.
-// When fixes are queued we retry aggressively (5 s); otherwise relax (30 s).
-unsigned long currentJoinRetryMs() {
-  return queueHasFixes() ? JOIN_RETRY_AGGRESSIVE_MS : JOIN_RETRY_MS;
-}
-
-unsigned long currentUplinkRetryMs() {
-  return queueHasFixes() ? UPLINK_RETRY_AGGRESSIVE_MS : UPLINK_RETRY_MS;
 }
 
 // Enqueue a new fix. If queue is full, the oldest fix is silently dropped.
@@ -524,7 +492,6 @@ void toggleMute() {
 uint32_t bootCount = 0;
 uint32_t uplinkCounter = 0;
 
-bool joined = false;
 bool waitingToAttemptUplink = false;
 bool sendRequested = false;
 
@@ -533,7 +500,6 @@ int16_t lastUplinkCode = 0;
 
 unsigned long lastOled = 0;
 unsigned long lastHeartbeatMs = 0;
-unsigned long nextJoinAttemptMs = 0;
 unsigned long nextUplinkAttemptMs = 0;
 
 // Button state — ISR-based edge capture for responsiveness during blocking calls
@@ -577,13 +543,6 @@ bool longPressHandled          = false;
 bool previousGpsFixUsable = false;
 
 // ═══════════════════════════════════════════════
-// LinkCheck connectivity state
-// ═══════════════════════════════════════════════
-unsigned long lastLinkCheckMs    = 0;
-uint8_t       linkCheckFailCount = 0;
-bool          linkCheckPending   = false;
-
-// ═══════════════════════════════════════════════
 // Sunrise / sunset state
 // ═══════════════════════════════════════════════
 bool     nightMode         = false;
@@ -599,7 +558,6 @@ double   sunsetUTC_min     = 0.0;
 enum LedMode {
   LED_IDLE,
   LED_FLASH_RED,
-  LED_FLASH_ORANGE,
   LED_PULSE_ORANGE,
   LED_GREEN_HOLD,
   LED_GREEN_BRIEF,    // short green flash when more fixes remain in queue
@@ -743,14 +701,6 @@ void startFlashRed3() {
   showPixel(255, 0, 0);
 }
 
-void startFlashOrange3() {
-  ledMode = LED_FLASH_ORANGE;
-  ledPhaseStartMs = millis();
-  flashTogglesRemaining = 6;
-  flashOn = true;
-  showPixel(255, 100, 0);
-}
-
 void startOrangePulse() {
   ledMode = LED_PULSE_ORANGE;
   requestStartMs = millis();
@@ -776,11 +726,7 @@ void updateIdlePixel() {
   }
 
   if (gps.location.isValid() && gps.location.age() < GPS_FIX_MAX_AGE_MS) {
-    if (joined) {
-      showPixel(0, 0, 40);    // blue: GPS fix + LoRaWAN connected
-    } else {
-      showPixel(30, 0, 40);   // purple: GPS fix but not connected
-    }
+    showPixel(0, 0, 40);    // blue: GPS fix
   } else {
     setPixelOff();             // dark: no GPS fix
   }
@@ -805,21 +751,6 @@ void updateLedState() {
           updateIdlePixel();
         } else {
           showPixel(flashOn ? 255 : 0, 0, 0);
-        }
-      }
-      break;
-
-    case LED_FLASH_ORANGE:
-      if (now - ledPhaseStartMs >= FLASH_INTERVAL_MS) {
-        ledPhaseStartMs = now;
-        flashOn = !flashOn;
-        flashTogglesRemaining--;
-
-        if (flashTogglesRemaining <= 0) {
-          ledMode = LED_PULSE_ORANGE;
-          requestStartMs = millis();
-        } else {
-          showPixel(flashOn ? 255 : 0, flashOn ? 100 : 0, 0);
         }
       }
       break;
@@ -1016,40 +947,8 @@ void saveSession() {
 }
 
 // ═══════════════════════════════════════════════
-// LoRaWAN join / restore
+// LoRaWAN join (fresh attempt each time)
 // ═══════════════════════════════════════════════
-int16_t restoreOrJoinOnce() {
-  node.beginOTAA(appEui, devEui, nwkKey, appKey);
-
-  store.begin("radiolib", false);
-
-  if (store.isKey("nonces")) {
-    uint8_t buffer[RADIOLIB_LORAWAN_NONCES_BUF_SIZE];
-    store.getBytes("nonces", buffer, RADIOLIB_LORAWAN_NONCES_BUF_SIZE);
-
-    int16_t state = node.setBufferNonces(buffer);
-    if (state == RADIOLIB_ERR_NONE) {
-      state = node.setBufferSession(LWsession);
-    }
-    if (state == RADIOLIB_ERR_NONE) {
-      state = node.activateOTAA();
-      if (state == RADIOLIB_LORAWAN_SESSION_RESTORED) {
-        store.end();
-        return state;
-      }
-    }
-  }
-
-  int16_t state = node.activateOTAA();
-  if (state == RADIOLIB_LORAWAN_NEW_SESSION) {
-    saveNonces();
-    saveSession();
-  }
-
-  store.end();
-  return state;
-}
-
 bool attemptJoinNow() {
   Serial.println("[LoRaWAN] Join attempt...");
 
@@ -1068,8 +967,6 @@ bool attemptJoinNow() {
       if (s == RADIOLIB_LORAWAN_SESSION_RESTORED) {
         Serial.println("[LoRaWAN] Session restored");
         store.end();
-        joined = true;
-        linkCheckFailCount = 0;
         return true;
       }
     }
@@ -1087,82 +984,26 @@ bool attemptJoinNow() {
     Serial.println("[LoRaWAN] Joined OK (new session)");
     saveSession();
     store.end();
-    joined = true;
-    linkCheckFailCount = 0;
     return true;
   }
 
   Serial.printf("[LoRaWAN] Join failed (%d)\n", state);
   store.end();
-  joined = false;
   return false;
 }
 
 // ═══════════════════════════════════════════════
-// LinkCheck connectivity probe
-// ═══════════════════════════════════════════════
-void sendLinkCheck() {
-  if (!joined) return;
-
-  int16_t macState = node.sendMacCommandReq(RADIOLIB_LORAWAN_MAC_LINK_CHECK);
-  if (macState != RADIOLIB_ERR_NONE) {
-    Serial.printf("[LinkCheck] Failed to queue MAC cmd (%d)\n", macState);
-    return;
-  }
-
-  uint8_t probe = 0x00;
-  int16_t state = node.sendReceive(&probe, 1, 2, false);
-
-  store.begin("radiolib", false);
-  uint8_t nBuf[RADIOLIB_LORAWAN_NONCES_BUF_SIZE];
-  memcpy(nBuf, node.getBufferNonces(), RADIOLIB_LORAWAN_NONCES_BUF_SIZE);
-  store.putBytes("nonces", nBuf, RADIOLIB_LORAWAN_NONCES_BUF_SIZE);
-  store.end();
-  saveSession();
-
-  if (state > 0) {
-    uint8_t margin = 0, gwCnt = 0;
-    int16_t lcState = node.getMacLinkCheckAns(&margin, &gwCnt);
-    if (lcState == RADIOLIB_ERR_NONE) {
-      Serial.printf("[LinkCheck] OK — margin=%u dB, gateways=%u (Rx%d)\n",
-                    margin, gwCnt, state);
-    } else {
-      Serial.printf("[LinkCheck] Downlink in Rx%d but no LinkCheckAns (%d)\n",
-                    state, lcState);
-    }
-    linkCheckFailCount = 0;
-    linkCheckPending = false;
-  } else if (state == 0) {
-    linkCheckFailCount++;
-    linkCheckPending = false;
-    Serial.printf("[LinkCheck] No response (fail %u/%u)\n",
-                  linkCheckFailCount, LINKCHECK_FAIL_THRESHOLD);
-
-    if (linkCheckFailCount >= LINKCHECK_FAIL_THRESHOLD) {
-      Serial.println("[LinkCheck] Threshold reached — marking disconnected");
-      joined = false;
-      nextJoinAttemptMs = millis() + currentJoinRetryMs();
-    }
-  } else {
-    linkCheckFailCount++;
-    linkCheckPending = false;
-    Serial.printf("[LinkCheck] Error %d (fail %u/%u)\n",
-                  state, linkCheckFailCount, LINKCHECK_FAIL_THRESHOLD);
-
-    if (linkCheckFailCount >= LINKCHECK_FAIL_THRESHOLD) {
-      Serial.println("[LinkCheck] Threshold reached — marking disconnected");
-      joined = false;
-      nextJoinAttemptMs = millis() + currentJoinRetryMs();
-    }
-  }
-}
-
-// ═══════════════════════════════════════════════
-// Uplink — sends the oldest fix in the queue
+// Uplink — joins if needed, then sends the oldest fix in the queue
 // ═══════════════════════════════════════════════
 bool sendNextQueuedUplink() {
   const GpsFix* fix = peekFix();
-  if (!fix || !joined) return false;
+  if (!fix) return false;
+
+  // Attempt join if we don't have a session
+  if (!attemptJoinNow()) {
+    Serial.println("[Uplink] Join failed, will retry next cycle");
+    return false;
+  }
 
   uint8_t payload[13];
   memset(payload, 0, sizeof(payload));
@@ -1200,7 +1041,6 @@ bool sendNextQueuedUplink() {
   if (state > 0) {
     uplinkCounter++;
     lastUplinkOk = true;
-    linkCheckFailCount = 0;
     Serial.printf("  -> Confirmed uplink acknowledged in Rx window %d\n", state);
 
     store.begin("radiolib", false);
@@ -1226,7 +1066,6 @@ bool sendNextQueuedUplink() {
     Serial.printf("  x  Uplink failed (%d); keeping fix in queue for retry\n", state);
   }
 
-  joined = false;
   return false;
 }
 
@@ -1238,11 +1077,11 @@ void updateDisplay() {
   display.setTextAlignment(TEXT_ALIGN_LEFT);
   display.setFont(ArialMT_Plain_10);
 
-  // Line 0: LoRaWAN status
-  if (joined) {
-    display.drawString(0, 0, "LoRaWAN: connected");
+  // Line 0: status
+  if (queueHasFixes()) {
+    display.drawString(0, 0, "Uplink pending...");
   } else {
-    display.drawString(0, 0, "LoRaWAN: disconnected");
+    display.drawString(0, 0, "Idle");
   }
 
   // Line 1: GPS status + mute indicator
@@ -1262,13 +1101,10 @@ void updateDisplay() {
   String line;
   if (fixQueueCount > 0) {
     line = String("Queue: ") + fixQueueCount + " pending";
-    if (!joined) line += " (retry 5s)";
   } else if (nightMode) {
     line = "Night mode (15%)";
-  } else if (joined) {
-    line = String("LinkChk ok (fail ") + linkCheckFailCount + ")";
   } else {
-    line = String("LinkChk fail ") + linkCheckFailCount + "/" + LINKCHECK_FAIL_THRESHOLD;
+    line = String("Uplinks sent: ") + uplinkCounter;
   }
   display.drawString(0, 52, line);
 
@@ -1276,8 +1112,7 @@ void updateDisplay() {
 }
 
 void printHeartbeat() {
-  Serial.printf("[HB] joined=%d queueDepth=%u gpsFix=%d sats=%d ledMode=%d age=%lu last=%d night=%d lcFail=%u muted=%d retryMs=%lu\n",
-                joined ? 1 : 0,
+  Serial.printf("[HB] queueDepth=%u gpsFix=%d sats=%d ledMode=%d age=%lu last=%d night=%d muted=%d\n",
                 fixQueueCount,
                 gpsFixUsable() ? 1 : 0,
                 (int)gps.satellites.value(),
@@ -1285,9 +1120,7 @@ void printHeartbeat() {
                 gps.location.isValid() ? (unsigned long)gps.location.age() : 999999UL,
                 (int)lastUplinkCode,
                 nightMode ? 1 : 0,
-                linkCheckFailCount,
-                piezoMuted ? 1 : 0,
-                (unsigned long)currentJoinRetryMs());
+                piezoMuted ? 1 : 0);
 }
 
 // ═══════════════════════════════════════════════
@@ -1305,19 +1138,14 @@ void handleButtonShortPress() {
   snapshotCurrentGpsToQueue();
   sendRequested = true;
   waitingToAttemptUplink = true;
-  nextUplinkAttemptMs = millis();
+  nextUplinkAttemptMs = millis();  // try immediately
 
   Serial.printf("  -> GPS snapshot enqueued (queue depth: %u)\n", fixQueueCount);
 
-  if (!joined) {
-    Serial.println("  -> not joined; orange x3 and aggressive join retry");
-    startFlashOrange3();
-    nextJoinAttemptMs = millis();  // try immediately
-    return;
+  // Start or continue orange pulse
+  if (ledMode != LED_PULSE_ORANGE) {
+    startOrangePulse();
   }
-
-  Serial.println("  -> joined; start orange pulse");
-  startOrangePulse();
 }
 
 void handleButtonLongPress() {
@@ -1340,13 +1168,9 @@ void setup() {
   Serial.println("  Heltec V4 — External NEO-6M LoRaWAN");
   Serial.printf("  Boot #%lu\n", (unsigned long)bootCount);
   Serial.println("  Night dimming: 15% between sunset/sunrise");
-  Serial.println("  LinkCheck every 3 min, disconnect after 2 fails");
   Serial.printf("  Piezo: %s\n", piezoMuted ? "MUTED" : "unmuted");
   Serial.printf("  Max queued fixes: %d\n", MAX_PENDING_FIXES);
-  Serial.printf("  Join retry: normal %lums / aggressive %lums\n",
-                (unsigned long)JOIN_RETRY_MS, (unsigned long)JOIN_RETRY_AGGRESSIVE_MS);
-  Serial.printf("  Uplink retry: normal %lums / aggressive %lums\n",
-                (unsigned long)UPLINK_RETRY_MS, (unsigned long)UPLINK_RETRY_AGGRESSIVE_MS);
+  Serial.printf("  Uplink retry interval: %lu ms\n", (unsigned long)UPLINK_RETRY_MS);
   Serial.println("========================================");
 
   pinMode(STATUS_LED_PIN, OUTPUT);
@@ -1414,18 +1238,10 @@ void setup() {
   //radio.setTCXO(1.7, 5000);
   node.setDatarate(2);
 
-  joined = attemptJoinNow();
-  nextJoinAttemptMs = millis() + currentJoinRetryMs();
-
   if (queueHasFixes()) {
-    if (joined) {
-      Serial.println("[Boot] Queued fixes present and joined; start orange pulse");
-      startOrangePulse();
-      nextUplinkAttemptMs = millis();
-    } else {
-      Serial.println("[Boot] Queued fixes present but not joined; orange x3 then aggressive retry");
-      startFlashOrange3();
-    }
+    Serial.println("[Boot] Queued fixes present; start orange pulse, will attempt uplink immediately");
+    startOrangePulse();
+    nextUplinkAttemptMs = millis();
   } else {
     ledMode = LED_IDLE;
     updateIdlePixel();
@@ -1436,11 +1252,9 @@ void setup() {
   lastOled = millis();
   lastHeartbeatMs = millis();
   lastSunCalcMs = 0;
-  lastLinkCheckMs = millis();
 
   Serial.println("[Setup] init complete");
-  Serial.printf("[Setup] joined=%d queueDepth=%u gpsChars=%lu\n",
-                joined ? 1 : 0,
+  Serial.printf("[Setup] queueDepth=%u gpsChars=%lu\n",
                 fixQueueCount,
                 (unsigned long)gps.charsProcessed());
   Serial.println("[Setup] entering main loop");
@@ -1476,36 +1290,8 @@ void loop() {
     }
   }
 
-  // Always try to maintain/recover LoRaWAN join
-  if (!joined && now >= nextJoinAttemptMs) {
-    unsigned long retryInterval = currentJoinRetryMs();
-    Serial.printf("[Loop] retrying LoRaWAN join (interval %lu ms)...\n",
-                  (unsigned long)retryInterval);
-    if (attemptJoinNow()) {
-      Serial.println("[Loop] join recovered");
-
-      if (queueHasFixes()) {
-        waitingToAttemptUplink = true;
-        nextUplinkAttemptMs = now;
-        if (ledMode != LED_PULSE_ORANGE) {
-          startOrangePulse();
-        }
-      }
-    } else {
-      nextJoinAttemptMs = now + retryInterval;
-      Serial.printf("[Loop] next join retry in %lu ms\n", (unsigned long)retryInterval);
-    }
-  }
-
-  // Periodic LinkCheck connectivity probe (only when joined and queue is empty)
-  if (joined && !queueHasFixes() && (now - lastLinkCheckMs >= LINKCHECK_INTERVAL_MS)) {
-    lastLinkCheckMs = now;
-    Serial.println("[Loop] Sending periodic LinkCheck...");
-    sendLinkCheck();
-  }
-
-  // Drain the fix queue whenever possible
-  if (queueHasFixes() && joined) {
+  // Drain the fix queue: attempt join+uplink every UPLINK_RETRY_MS
+  if (queueHasFixes() && now >= nextUplinkAttemptMs) {
     waitingToAttemptUplink = true;
 
     if (ledMode != LED_PULSE_ORANGE &&
@@ -1516,11 +1302,10 @@ void loop() {
     }
 
     // Guarantee at least 2 seconds of visible orange before each blocking send
-    if ((now - requestStartMs >= ORANGE_MIN_MS) && (now >= nextUplinkAttemptMs)) {
+    if (now - requestStartMs >= ORANGE_MIN_MS) {
       if (sendNextQueuedUplink()) {
         // Success — one fix sent
         playTone(playSuccess);
-        lastLinkCheckMs = now;
 
         if (queueHasFixes()) {
           // More fixes remain — brief green flash, then back to orange
@@ -1532,13 +1317,10 @@ void loop() {
           waitingToAttemptUplink = false;
           sendRequested = false;
           startGreenSuccess();
-          nextUplinkAttemptMs = now + UPLINK_RETRY_MS;  // back to normal interval
         }
       } else {
-        // Uplink failed — assume session may need recovery
-        joined = false;
-        nextJoinAttemptMs = now + currentJoinRetryMs();
-        nextUplinkAttemptMs = now + currentUplinkRetryMs();
+        // Join or uplink failed — retry after interval
+        nextUplinkAttemptMs = now + UPLINK_RETRY_MS;
         startOrangePulse();
       }
     }
