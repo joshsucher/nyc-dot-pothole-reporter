@@ -768,21 +768,32 @@ def extract_anchor_result(anchor_response: Any) -> Tuple[Optional[str], Optional
 
 
 def format_notification_address(geo: Dict[str, Any]) -> str:
-    display_name = str(geo.get("display_name") or "").strip()
-    if display_name:
-        return display_name
+    # display_name = str(geo.get("display_name") or "").strip()
+    # if display_name:
+    #     return display_name
 
     address = geo.get("address", {}) or {}
-    parts = [
-        address.get("house_number"),
-        address.get("road") or address.get("pedestrian") or address.get("footway"),
-        address.get("suburb") or address.get("city_district"),
-        address.get("city") or address.get("town") or address.get("borough"),
-        address.get("state"),
-        address.get("postcode"),
-    ]
-    return ", ".join(str(part).strip() for part in parts if part)
+    house = address.get("house_number")
+    road = address.get("road") or address.get("pedestrian") or address.get("footway")
 
+    state = address.get("state"),
+    zip = address.get("postcode"),
+
+    # Combine house number + road without comma
+    street_address = " ".join(str(x).strip() for x in [house, road] if x)
+
+    # Combine state + zip without comma
+    state_and_zip = " ".join(str(x).strip() for x in [state, zip] if x)
+    
+    parts = [
+        street_address,
+        address.get("suburb") or address.get("city_district"),
+        #address.get("city") or address.get("town") or address.get("borough"), # borough seems to live within 'suburb'
+        state_and_zip
+    ]
+    
+    return ", ".join(str(part).strip() for part in parts if part)
+    
 
 def ntfy_headers(extra_headers: Optional[Dict[str, str]] = None) -> Dict[str, str]:
     headers: Dict[str, str] = {}
