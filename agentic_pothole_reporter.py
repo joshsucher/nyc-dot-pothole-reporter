@@ -776,14 +776,14 @@ def format_notification_address(geo: Dict[str, Any]) -> str:
     house = address.get("house_number")
     road = address.get("road") or address.get("pedestrian") or address.get("footway")
 
-    state = address.get("state"),
-    zip = address.get("postcode"),
+    state = address.get("state")
+    postcode = address.get("postcode")
 
     # Combine house number + road without comma
     street_address = " ".join(str(x).strip() for x in [house, road] if x)
 
     # Combine state + zip without comma
-    state_and_zip = " ".join(str(x).strip() for x in [state, zip] if x)
+    state_and_zip = " ".join(str(x).strip() for x in [state, postcode] if x)
     
     parts = [
         street_address,
