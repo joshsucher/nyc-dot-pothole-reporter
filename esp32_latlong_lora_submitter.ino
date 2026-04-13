@@ -51,14 +51,23 @@
  *   - Multiple presses queued during a single blocking call are all
  *     processed on the next loop iteration.
  *
+ * ADDED: NYC geofence.
+ *   - A ~40-vertex polygon approximating the boundary of all five NYC
+ *     boroughs (Manhattan, Brooklyn, Queens, Bronx, Staten Island).
+ *   - Ray-casting point-in-polygon test determines if the current GPS
+ *     position is inside NYC.
+ *   - When outside NYC (but GPS fix is valid), behavior matches "no fix":
+ *     button press flashes red and does nothing, NeoPixel stays dark.
+ *   - OLED shows "GPS: outside NYC" when fix is valid but out of bounds.
+ *
  * Behavior:
  * - GNSS stays on and is parsed continuously, always seeking/maintaining a fix.
  * - Idle LED:
- *     - Blue when GPS fix is fresh
- *     - Dark when no fresh GPS fix
+ *     - Blue when GPS fix is fresh AND inside NYC
+ *     - Dark when no fresh GPS fix OR outside NYC
  * - Button press:
- *     - No GPS fix: flash red 3 times, do nothing else
- *     - GPS fix present:
+ *     - No GPS fix or outside NYC: flash red 3 times, do nothing else
+ *     - GPS fix present and inside NYC:
  *         - enqueue current GPS fix to queue + NVS
  *         - start orange pulse, attempt join+uplink every 15 s
  * - Long button press (~800 ms): toggle piezo mute/unmute (persisted to NVS)
@@ -138,6 +147,92 @@
 // Brightness multiplier applied between sunset and sunrise
 #define NIGHT_BRIGHTNESS  0.15f
 #define DAY_BRIGHTNESS    1.00f
+
+// ═══════════════════════════════════════════════
+// NYC geofence — simplified polygon (~40 vertices)
+//
+// Approximates the outline of all five boroughs:
+//   Manhattan, Brooklyn, Queens, the Bronx, Staten Island.
+// Vertices are listed counter-clockwise. Accuracy is within
+// a few hundred meters — enough to reject NJ, Westchester,
+// Nassau, and open water while accepting all of NYC.
+// ═══════════════════════════════════════════════
+
+// Forward declaration — needed because Arduino IDE auto-generates function
+// prototypes and may reference GpsFix before its full definition below.
+struct GpsFix;
+
+struct GeoPoint {
+  float lat;
+  float lon;
+};
+
+// The polygon traces NYC's perimeter roughly:
+static const GeoPoint nycPoly[] PROGMEM = {
+  { 40.4932, -74.2587 },
+  { 40.5600, -73.7700 },
+  { 40.5842, -73.7577 },
+  { 40.5930, -73.7470 },
+  { 40.5938, -73.7377 },
+  { 40.6037, -73.7379 },
+  { 40.6128, -73.7458 },
+  { 40.6127, -73.7639 },
+  { 40.6272, -73.7601 },
+  { 40.6354, -73.7392 },
+  { 40.6465, -73.7409 },
+  { 40.6517, -73.7246 },
+  { 40.6653, -73.7274 },
+  { 40.6800, -73.7250 },
+  { 40.7119, -73.7266 },
+  { 40.7225, -73.7302 },
+  { 40.7276, -73.7070 },
+  { 40.7396, -73.6991 },
+  { 40.7525, -73.7011 },
+  { 40.8039, -73.7838 },
+  { 40.8716, -73.7476 },
+  { 40.8953, -73.8395 },
+  { 40.9038, -73.8412 },
+  { 40.9092, -73.8530 },
+  { 40.9011, -73.8604 },
+  { 40.9161, -73.9133 },
+  { 40.8063, -73.9778 },
+  { 40.7496, -74.0173 },
+  { 40.6931, -74.0317 },
+  { 40.6510, -74.0825 },
+  { 40.6421, -74.1447 },
+  { 40.6457, -74.1855 },
+  { 40.6296, -74.2044 },
+  { 40.5926, -74.2048 },
+  { 40.5576, -74.2168 },
+  { 40.5542, -74.2480 },
+  { 40.4932, -74.2587 },
+};
+
+static const int NYC_POLY_VERTICES = sizeof(nycPoly) / sizeof(nycPoly[0]) - 1;
+// Last vertex duplicates first to close the polygon; vertex count for
+// the ray-cast algorithm is the number of unique vertices.
+
+// ── Ray-casting point-in-polygon test ───────
+// Returns true if (lat, lon) is inside the NYC polygon.
+// Uses the standard odd-crossing-number algorithm.
+bool pointInNYC(float lat, float lon) {
+  bool inside = false;
+
+  for (int i = 0, j = NYC_POLY_VERTICES - 1; i < NYC_POLY_VERTICES; j = i++) {
+    float yi = nycPoly[i].lat;
+    float xi = nycPoly[i].lon;
+    float yj = nycPoly[j].lat;
+    float xj = nycPoly[j].lon;
+
+    // Does a horizontal ray from (lon, lat) heading east cross this edge?
+    if (((yi > lat) != (yj > lat)) &&
+        (lon < (xj - xi) * (lat - yi) / (yj - yi) + xi)) {
+      inside = !inside;
+    }
+  }
+
+  return inside;
+}
 
 // ═══════════════════════════════════════════════
 // TTN credentials (OTAA) — replace with yours
@@ -725,10 +820,10 @@ void updateIdlePixel() {
     return;
   }
 
-  if (gps.location.isValid() && gps.location.age() < GPS_FIX_MAX_AGE_MS) {
-    showPixel(0, 0, 40);    // blue: GPS fix
+  if (gpsFixUsable()) {
+    showPixel(0, 0, 40);    // blue: GPS fix inside NYC
   } else {
-    setPixelOff();             // dark: no GPS fix
+    setPixelOff();             // dark: no GPS fix or outside NYC
   }
 }
 
@@ -811,7 +906,23 @@ void feedGps() {
   }
 }
 
+// Returns true only if we have a fresh GPS fix AND the position is inside NYC.
+// All downstream behavior (button gating, idle LED, fix transitions) uses
+// this function, so being outside NYC is treated identically to having no fix.
 bool gpsFixUsable() {
+  if (!gps.location.isValid() || gps.location.age() >= GPS_FIX_MAX_AGE_MS) {
+    return false;
+  }
+
+  // Check NYC geofence
+  float lat = (float)gps.location.lat();
+  float lon = (float)gps.location.lng();
+  return pointInNYC(lat, lon);
+}
+
+// Separate helper: do we have a raw GPS fix (ignoring geofence)?
+// Used only for OLED display to distinguish "no fix" from "outside NYC".
+bool gpsHasRawFix() {
   return gps.location.isValid() && gps.location.age() < GPS_FIX_MAX_AGE_MS;
 }
 
@@ -922,10 +1033,10 @@ void checkGpsFixTransitions() {
 
   if (currentFix != previousGpsFixUsable) {
     if (!currentFix) {
-      Serial.println("[Piezo] GPS fix lost — error tone");
+      Serial.println("[Piezo] GPS fix lost (or left NYC) — error tone");
       // playTone(playError);
     } else {
-      Serial.println("[Piezo] GPS fix acquired — arpeggio tone");
+      Serial.println("[Piezo] GPS fix acquired (inside NYC) — arpeggio tone");
       // playTone(playFixAcquired);
     }
 
@@ -1085,7 +1196,15 @@ void updateDisplay() {
   }
 
   // Line 1: GPS status + mute indicator
-  String gpsLine = gpsFixUsable() ? "GPS: fix (NEO-6M)" : "GPS: no fix";
+  // Distinguish between no fix, fix but outside NYC, and fix inside NYC
+  String gpsLine;
+  if (!gps.location.isValid() || gps.location.age() >= GPS_FIX_MAX_AGE_MS) {
+    gpsLine = "GPS: no fix";
+  } else if (!gpsFixUsable()) {
+    gpsLine = "GPS: outside NYC";
+  } else {
+    gpsLine = "GPS: fix (NYC)";
+  }
   if (piezoMuted) gpsLine += " [MUTE]";
   display.drawString(0, 12, gpsLine);
 
@@ -1112,9 +1231,13 @@ void updateDisplay() {
 }
 
 void printHeartbeat() {
-  Serial.printf("[HB] queueDepth=%u gpsFix=%d sats=%d ledMode=%d age=%lu last=%d night=%d muted=%d\n",
+  bool rawFix = gpsHasRawFix();
+  bool inNYC  = rawFix ? pointInNYC((float)gps.location.lat(), (float)gps.location.lng()) : false;
+
+  Serial.printf("[HB] queueDepth=%u gpsFix=%d inNYC=%d sats=%d ledMode=%d age=%lu last=%d night=%d muted=%d\n",
                 fixQueueCount,
-                gpsFixUsable() ? 1 : 0,
+                rawFix ? 1 : 0,
+                inNYC ? 1 : 0,
                 (int)gps.satellites.value(),
                 (int)ledMode,
                 gps.location.isValid() ? (unsigned long)gps.location.age() : 999999UL,
@@ -1130,7 +1253,11 @@ void handleButtonShortPress() {
   Serial.println("[Button] Short press");
 
   if (!gpsFixUsable()) {
-    Serial.println("  -> no fresh GPS fix; red x3");
+    if (gpsHasRawFix()) {
+      Serial.println("  -> GPS fix present but outside NYC; red x3");
+    } else {
+      Serial.println("  -> no fresh GPS fix; red x3");
+    }
     startFlashRed3();
     return;
   }
@@ -1168,6 +1295,7 @@ void setup() {
   Serial.println("  Heltec V4 — External NEO-6M LoRaWAN");
   Serial.printf("  Boot #%lu\n", (unsigned long)bootCount);
   Serial.println("  Night dimming: 15% between sunset/sunrise");
+  Serial.println("  Geofence: NYC five boroughs (polygon)");
   Serial.printf("  Piezo: %s\n", piezoMuted ? "MUTED" : "unmuted");
   Serial.printf("  Max queued fixes: %d\n", MAX_PENDING_FIXES);
   Serial.printf("  Uplink retry interval: %lu ms\n", (unsigned long)UPLINK_RETRY_MS);
