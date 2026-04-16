@@ -71,7 +71,7 @@ BOROUGH_MAP = {
 }
 
 HIGHWAY_PATTERNS = re.compile(
-    r"\b(expressway|expy|highway|hwy|parkway|pkwy|turnpike|tpke|"
+    r"\b(expressway|expy|highway|hwy|turnpike|tpke|"
     r"interstate|i-\d|thruway|bridge|tunnel)\b",
     re.IGNORECASE,
 )
